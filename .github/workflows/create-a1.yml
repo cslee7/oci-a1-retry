@@ -29,6 +29,12 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
+      # Running attempt total, carried between runs in the (free) Actions cache.
+      - uses: actions/cache/restore@v5
+        with:
+          path: attempt-count.txt
+          key: attempt-count-${{ github.run_id }}
+          restore-keys: attempt-count-
       - id: try
         run: python -u create_a1.py
         env:
@@ -38,6 +44,7 @@ jobs:
           LOOP_MINUTES: "330"
           RETRY_SECONDS: "90"
           BACKOFF_SECONDS: "300"
+          COUNT_FILE: attempt-count.txt
           GH_TOKEN: ${{ github.token }}   # opens notification issues
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
@@ -45,6 +52,11 @@ jobs:
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+      - uses: actions/cache/save@v5
+        if: always() && hashFiles('attempt-count.txt') != ''
+        with:
+          path: attempt-count.txt
+          key: attempt-count-${{ github.run_id }}
       - name: Stop retrying (done or settings error)
         if: steps.try.outputs.stop == 'true'
         env:

@@ -49,6 +49,9 @@ TARGET_OCPUS, TARGET_MEM = SHAPES[0]
 LOOP_MINUTES = float(os.environ.get("LOOP_MINUTES", "0"))
 RETRY_SECONDS = float(os.environ.get("RETRY_SECONDS", "90"))
 BACKOFF_SECONDS = float(os.environ.get("BACKOFF_SECONDS", "300"))
+# Running total of attempts across runs (the workflow keeps this file in the
+# Actions cache between runs).
+COUNT_FILE = os.environ.get("COUNT_FILE", "")
 LIVE_STATES = {"PROVISIONING", "STARTING", "RUNNING", "STOPPING", "STOPPED"}
 
 
@@ -111,6 +114,24 @@ def fatal(reason):
     return 0
 
 
+def load_total():
+    try:
+        with open(COUNT_FILE, encoding="utf-8") as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def save_total(total, n):
+    if COUNT_FILE:
+        with open(COUNT_FILE, "w", encoding="utf-8") as f:
+            f.write(str(total))
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"누적 시도 {total}번 (이번 실행 {n}번)\n")
+
+
 def main():
     missing = [k for k in REQUIRED if not os.environ.get(k, "").strip()]
     if missing:
@@ -137,10 +158,13 @@ def main():
     bot = Bot(config, compartment, tenancy)
 
     deadline = time.time() + LOOP_MINUTES * 60
+    total = load_total()
     n = 0
     while True:
         n += 1
-        print(f"--- attempt {n} ({time.strftime('%H:%M:%S')} UTC)")
+        total += 1
+        save_total(total, n)
+        print(f"--- 누적 {total}번째 (이번 실행 {n}번째) {time.strftime('%H:%M:%S')} UTC")
         wait = RETRY_SECONDS
         try:
             if bot.attempt():
