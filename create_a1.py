@@ -293,7 +293,7 @@ class Bot:
                     print(f"Launch {ocpus:g} OCPU/{mem:g}GB: service limit ({e.code})")
                     continue
                 raise
-            print(f"Created {ocpus:g} OCPU/{mem:g}GB!")
+            print(f"**Created {ocpus:g} OCPU/{mem:g}GB!**")
             if ocpus >= TARGET_OCPUS and mem >= TARGET_MEM:
                 finish(ocpus, mem)
                 return True
@@ -340,7 +340,7 @@ class Bot:
             if is_slow(e):
                 raise Slow()
             raise
-        print(f"Resize {ocpus:g}->{TARGET_OCPUS:g} OCPU: capacity {status}")
+        print(f"Resize {TARGET_OCPUS:g} OCPU/{TARGET_MEM:g}GB: capacity {status}")
         if status != "AVAILABLE":
             return False
         try:
@@ -356,16 +356,16 @@ class Bot:
             if is_slow(e):
                 raise Slow()
             if "capacity" in (e.message or "").lower():
-                print("Resize: out of capacity")
+                print(f"Resize {TARGET_OCPUS:g} OCPU/{TARGET_MEM:g}GB: out of capacity")
                 return False
             raise
-        print("Resize requested (reboots)")
+        print(f"Resize {TARGET_OCPUS:g} OCPU/{TARGET_MEM:g}GB: requested (reboots)")
         end = time.time() + 15 * 60
         time.sleep(30)
         while time.time() < end:
             cur = self.compute.get_instance(inst.id).data
             if cur.lifecycle_state == "RUNNING" and (cur.shape_config.ocpus or 0) >= TARGET_OCPUS:
-                print(f"Resized to {cur.shape_config.ocpus:g} OCPU/{cur.shape_config.memory_in_gbs:g}GB!")
+                print(f"**Resized to {cur.shape_config.ocpus:g} OCPU/{cur.shape_config.memory_in_gbs:g}GB!**")
                 finish(cur.shape_config.ocpus, cur.shape_config.memory_in_gbs)
                 return True
             if cur.lifecycle_state == "RUNNING" and time.time() > end - 12 * 60:
