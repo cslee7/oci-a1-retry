@@ -20,6 +20,7 @@ The repository is public, so its logs are public: this script never prints the
 public IP or OCIDs. Writes stop=true to GITHUB_OUTPUT when the workflow should
 turn itself off (finished, or a settings/permission error).
 """
+import datetime
 import json
 import os
 import sys
@@ -116,6 +117,13 @@ def fatal(reason):
     return 0
 
 
+KST = datetime.timezone(datetime.timedelta(hours=9))
+
+
+def kst_now():
+    return datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
+
+
 def load_total():
     try:
         with open(COUNT_FILE, encoding="utf-8") as f:
@@ -166,7 +174,7 @@ def main():
         n += 1
         total += 1
         save_total(total, n)
-        print(f"--- 누적 {total}번째 (이번 실행 {n}번째) {time.strftime('%H:%M:%S')} UTC")
+        print(f"--- 누적 {total}번째 (이번 실행 {n}번째) {kst_now()}")
         wait = RETRY_SECONDS
         try:
             if bot.attempt():
