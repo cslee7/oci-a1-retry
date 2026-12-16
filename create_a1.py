@@ -185,7 +185,7 @@ def main():
         n += 1
         total += 1
         save_counts(act, total, n)
-        head = f"Act {act} - {n}번째 (누적 {total}) | {kst_now()}"
+        head = f"Act {act} - {n} (누적 {total}) | {kst_now()}"
         wait = RETRY_SECONDS
         stop = None
         buf = io.StringIO()
