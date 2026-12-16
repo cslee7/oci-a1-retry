@@ -5,7 +5,8 @@ the cron asks (often only a few times a day), so one run keeps retrying inside
 the job for up to LOOP_MINUTES, waiting RETRY_SECONDS between attempts.
 
 Each attempt:
-  * No A1 yet   -> launch 2 OCPU/12 GB, if out of capacity launch 1 OCPU/6 GB.
+  * No A1 yet   -> launch the sizes in SHAPES in order (workflow uses only
+                   1 OCPU/6 GB: two launches back to back hit "Too many requests").
                    Got 2/12 -> issue "done" and stop.
                    Got 1/6  -> issue "got 1 OCPU, still trying for 2" and go on.
   * A1 with < 2 OCPU -> ask OCI whether 2/12 capacity is free (capacity report,
@@ -39,13 +40,14 @@ REQUIRED = [
 REGION = os.environ.get("OCI_REGION", "ap-osaka-1")
 NAME = os.environ.get("INSTANCE_NAME", "works")
 SHAPE = "VM.Standard.A1.Flex"
-# "ocpus/memory_gb" pairs, tried in order. The first one is the target size.
+# "ocpus/memory_gb" pairs launched in order on each attempt.
 SHAPES = [
     tuple(float(x) for x in s.split("/"))
     for s in os.environ.get("SHAPES", "2/12,1/6").split(",")
     if s.strip()
 ]
-TARGET_OCPUS, TARGET_MEM = SHAPES[0]
+# Size we finally want; a smaller instance is resized up to it.
+TARGET_OCPUS, TARGET_MEM = (float(x) for x in os.environ.get("TARGET", "2/12").split("/"))
 LOOP_MINUTES = float(os.environ.get("LOOP_MINUTES", "0"))
 RETRY_SECONDS = float(os.environ.get("RETRY_SECONDS", "90"))
 BACKOFF_SECONDS = float(os.environ.get("BACKOFF_SECONDS", "300"))
@@ -138,7 +140,7 @@ def main():
         print("Secrets not set yet, skipping: " + ", ".join(missing))
         return 0
 
-    for ocpus, mem in SHAPES:
+    for ocpus, mem in SHAPES + [(TARGET_OCPUS, TARGET_MEM)]:
         if ocpus > 2 or mem > 12:
             return fatal(f"SHAPES 값 {ocpus:g}/{mem:g} 이 Always Free 한도(2/12)를 넘어요.")
 
