@@ -197,15 +197,15 @@ def main():
             except Fatal as e:
                 stop = ("fatal", str(e))
             except Slow:
-                print(f"Too many requests, waiting {BACKOFF_SECONDS:g} s")
+                print(f"요청 많음, {BACKOFF_SECONDS:g}초 쉼")
                 wait = BACKOFF_SECONDS
             except oci.exceptions.ServiceError as e:
                 if e.status in (400, 401, 404) or e.code in ("NotAuthenticated", "NotAuthorizedOrNotFound"):
                     stop = ("fatal", f"권한/인증 오류 {e.status} {e.code}")
                 else:
-                    print(f"Temporary error {e.status} {e.code}")
+                    print(f"일시 오류 {e.status} {e.code}")
             except Exception as e:  # network hiccup etc.
-                print(f"Temporary error {type(e).__name__}")
+                print(f"일시 오류 {type(e).__name__}")
         parts = [x.strip() for x in buf.getvalue().splitlines() if x.strip()]
         print(" | ".join([head] + parts), flush=True)
         if stop == "done":
@@ -213,7 +213,7 @@ def main():
         if stop:
             return fatal(stop[1])
         if time.time() + wait > deadline:
-            print("Run time used up. The next scheduled run continues.")
+            print("이번 실행 시간 끝. 다음 예약 실행이 이어서 합니다.")
             return 0
         time.sleep(wait)
 
@@ -287,13 +287,13 @@ class Bot:
                 if is_slow(e):
                     raise Slow()
                 if "capacity" in msg:
-                    print(f"Launch {ocpus:g} OCPU/{mem:g}GB: out of capacity")
+                    print(f"{ocpus:g} OCPU/{mem:g}GB 생성: 자리 없음")
                     continue
                 if "limit" in msg or "quota" in msg:
-                    print(f"Launch {ocpus:g} OCPU/{mem:g}GB: service limit ({e.code})")
+                    print(f"{ocpus:g} OCPU/{mem:g}GB 생성: 한도 초과 ({e.code})")
                     continue
                 raise
-            print(f"**Created {ocpus:g} OCPU/{mem:g}GB!**")
+            print(f"**{ocpus:g} OCPU/{mem:g}GB 생성 성공!**")
             if ocpus >= TARGET_OCPUS and mem >= TARGET_MEM:
                 finish(ocpus, mem)
                 return True
@@ -311,11 +311,11 @@ class Bot:
         ocpus = inst.shape_config.ocpus or 0
         mem = inst.shape_config.memory_in_gbs or 0
         if ocpus >= TARGET_OCPUS and mem >= TARGET_MEM:
-            print(f"Server already {ocpus:g} OCPU/{mem:g}GB")
+            print(f"이미 {ocpus:g} OCPU/{mem:g}GB 서버 있음")
             finish(ocpus, mem)
             return True
         if inst.lifecycle_state != "RUNNING":
-            print(f"Server {inst.lifecycle_state}, resize when RUNNING")
+            print(f"서버 {inst.lifecycle_state}, 켜지면 늘리기 시도")
             return False
         if self.ad is None:
             self.ad = inst.availability_domain
@@ -340,7 +340,7 @@ class Bot:
             if is_slow(e):
                 raise Slow()
             raise
-        print(f"Resize {TARGET_OCPUS:g} OCPU/{TARGET_MEM:g}GB: capacity {status}")
+        print(f"{TARGET_OCPUS:g} OCPU/{TARGET_MEM:g}GB 늘리기: {'자리 있음' if status == 'AVAILABLE' else '자리 없음'}")
         if status != "AVAILABLE":
             return False
         try:
@@ -356,23 +356,23 @@ class Bot:
             if is_slow(e):
                 raise Slow()
             if "capacity" in (e.message or "").lower():
-                print(f"Resize {TARGET_OCPUS:g} OCPU/{TARGET_MEM:g}GB: out of capacity")
+                print(f"{TARGET_OCPUS:g} OCPU/{TARGET_MEM:g}GB 늘리기: 자리 없음")
                 return False
             raise
-        print(f"Resize {TARGET_OCPUS:g} OCPU/{TARGET_MEM:g}GB: requested (reboots)")
+        print(f"{TARGET_OCPUS:g} OCPU/{TARGET_MEM:g}GB 늘리기 요청(재부팅)")
         end = time.time() + 15 * 60
         time.sleep(30)
         while time.time() < end:
             cur = self.compute.get_instance(inst.id).data
             if cur.lifecycle_state == "RUNNING" and (cur.shape_config.ocpus or 0) >= TARGET_OCPUS:
-                print(f"**Resized to {cur.shape_config.ocpus:g} OCPU/{cur.shape_config.memory_in_gbs:g}GB!**")
+                print(f"**{cur.shape_config.ocpus:g} OCPU/{cur.shape_config.memory_in_gbs:g}GB로 늘리기 성공!**")
                 finish(cur.shape_config.ocpus, cur.shape_config.memory_in_gbs)
                 return True
             if cur.lifecycle_state == "RUNNING" and time.time() > end - 12 * 60:
-                print("Resize did not take, will retry")
+                print("늘리기 안 됨, 다시 시도")
                 return False
             time.sleep(20)
-        print("Resize still in progress after 15 min, check next time")
+        print("늘리기 15분째 진행 중, 다음에 확인")
         return False
 
 
