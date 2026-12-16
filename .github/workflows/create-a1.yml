@@ -40,9 +40,10 @@ jobs:
         env:
           OCI_REGION: ap-osaka-1
           INSTANCE_NAME: works
-          SHAPES: "2/12,1/6"
+          SHAPES: "1/6"     # launch size (one request per attempt)
+          TARGET: "2/12"    # then resize the same server up to this
           LOOP_MINUTES: "330"
-          RETRY_SECONDS: "90"
+          RETRY_SECONDS: "120"
           BACKOFF_SECONDS: "300"
           COUNT_FILE: attempt-count.txt
           GH_TOKEN: ${{ github.token }}   # opens notification issues
