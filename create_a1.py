@@ -1,20 +1,29 @@
-"""Try to create an OCI Always Free Ampere A1 instance.
+"""Get an OCI Always Free Ampere A1 instance, ideally 2 OCPU / 12 GB.
 
 Runs from GitHub Actions. GitHub runs scheduled workflows far less often than
 the cron asks (often only a few times a day), so one run keeps retrying inside
-the job: every RETRY_SECONDS for up to LOOP_MINUTES. Tries each shape size in
-SHAPES in order (default 2 OCPU/12GB, then 1 OCPU/6GB). "Out of capacity" and
-"Too many requests" are normal and are retried (exit 0, no failure e-mail).
+the job for up to LOOP_MINUTES, waiting RETRY_SECONDS between attempts.
 
-Writes to GITHUB_OUTPUT:
-  created=true  an A1 instance exists -> workflow opens an issue and stops
-  fatal=<text>  settings/permission error -> workflow opens an issue and stops
+Each attempt:
+  * No A1 yet   -> launch 2 OCPU/12 GB, if out of capacity launch 1 OCPU/6 GB.
+                   Got 2/12 -> issue "done" and stop.
+                   Got 1/6  -> issue "got 1 OCPU, still trying for 2" and go on.
+  * A1 with < 2 OCPU -> ask OCI whether 2/12 capacity is free (capacity report,
+                   no reboot). Only if it is, resize the SAME instance to 2/12
+                   (this reboots it). Success -> issue "done" and stop.
+  * A1 with 2 OCPU -> issue "done" and stop.
+Never launches a second instance and never asks for more than 2 OCPU / 12 GB.
+"Out of capacity" is retried; "Too many requests" waits BACKOFF_SECONDS.
+
 The repository is public, so its logs are public: this script never prints the
-public IP or OCIDs.
+public IP or OCIDs. Writes stop=true to GITHUB_OUTPUT when the workflow should
+turn itself off (finished, or a settings/permission error).
 """
+import json
 import os
 import sys
 import time
+import urllib.request
 
 import oci
 
@@ -30,15 +39,25 @@ REQUIRED = [
 REGION = os.environ.get("OCI_REGION", "ap-osaka-1")
 NAME = os.environ.get("INSTANCE_NAME", "works")
 SHAPE = "VM.Standard.A1.Flex"
-# "ocpus/memory_gb" pairs, tried in order. Always Free total is 2 OCPU / 12 GB.
+# "ocpus/memory_gb" pairs, tried in order. The first one is the target size.
 SHAPES = [
     tuple(float(x) for x in s.split("/"))
     for s in os.environ.get("SHAPES", "2/12,1/6").split(",")
     if s.strip()
 ]
+TARGET_OCPUS, TARGET_MEM = SHAPES[0]
 LOOP_MINUTES = float(os.environ.get("LOOP_MINUTES", "0"))
 RETRY_SECONDS = float(os.environ.get("RETRY_SECONDS", "90"))
+BACKOFF_SECONDS = float(os.environ.get("BACKOFF_SECONDS", "300"))
 LIVE_STATES = {"PROVISIONING", "STARTING", "RUNNING", "STOPPING", "STOPPED"}
+
+
+class Fatal(Exception):
+    pass
+
+
+class Slow(Exception):
+    """Too many requests."""
 
 
 def output(key, value):
@@ -49,8 +68,47 @@ def output(key, value):
     print(f"[output] {key}={value}")
 
 
-class Fatal(Exception):
-    pass
+def notify(title, body):
+    """Open an issue (GitHub e-mails the owner). Best effort."""
+    repo, token = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GH_TOKEN")
+    owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "")
+    print(f"[notify] {title}")
+    if not (repo and token):
+        return
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/issues",
+        data=json.dumps({"title": title, "body": f"@{owner} {body}"}).encode(),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        },
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req, timeout=30).read()
+    except Exception as e:
+        print(f"(issue not created: {type(e).__name__})")
+
+
+def finish(ocpus, mem):
+    notify(
+        "A1 서버 준비 완료",
+        f"오라클 A1 서버 '{NAME}'가 {ocpus:g} OCPU / {mem:g} GB로 준비됐어요. "
+        "공인 IP는 OCI 콘솔 > 컴퓨트 > 인스턴스에서 확인하세요(공개 저장소라 여기엔 적지 않아요). "
+        "자동 재시도는 꺼졌어요. 이제 OCI에서 이 API 키를 삭제하고 이 저장소의 Secrets도 지워 주세요.",
+    )
+    output("stop", "true")
+
+
+def fatal(reason):
+    print(f"FATAL: {reason}")
+    notify(
+        "A1 자동 재시도 멈춤: 설정 오류",
+        f"설정 문제로 재시도를 멈췄어요: {reason}. Secrets 또는 OCI 권한을 고친 뒤 "
+        "Actions 탭에서 이 워크플로를 다시 켜고(Enable) Run workflow를 누르세요.",
+    )
+    output("stop", "true")
+    return 0
 
 
 def main():
@@ -76,125 +134,192 @@ def main():
         oci.config.validate_config(config)
     except Exception as e:  # bad OCID/fingerprint/key format
         return fatal(f"Secrets 형식 오류: {type(e).__name__}")
-    clients = (
-        oci.core.ComputeClient(config),
-        oci.identity.IdentityClient(config),
-    )
+    bot = Bot(config, compartment, tenancy)
 
     deadline = time.time() + LOOP_MINUTES * 60
     n = 0
     while True:
         n += 1
         print(f"--- attempt {n} ({time.strftime('%H:%M:%S')} UTC)")
+        wait = RETRY_SECONDS
         try:
-            result = attempt(compartment, tenancy, *clients)
+            if bot.attempt():
+                return 0
         except Fatal as e:
             return fatal(str(e))
+        except Slow:
+            print(f"Too many requests, waiting {BACKOFF_SECONDS:g} s.")
+            wait = BACKOFF_SECONDS
         except oci.exceptions.ServiceError as e:
             if e.status in (400, 401, 404) or e.code in ("NotAuthenticated", "NotAuthorizedOrNotFound"):
                 return fatal(f"권한/인증 오류 {e.status} {e.code}")
             print(f"Temporary error {e.status} {e.code}, will retry.")
-            result = "retry"
         except Exception as e:  # network hiccup etc.
             print(f"Temporary error {type(e).__name__}, will retry.")
-            result = "retry"
-        if result == "done":
-            return 0
-        wait = 300 if result == "slow" else RETRY_SECONDS
         if time.time() + wait > deadline:
             print("Loop time used up. The next scheduled run continues.")
             return 0
         time.sleep(wait)
 
 
-def fatal(reason):
-    print(f"FATAL: {reason}")
-    output("fatal", reason)
-    return 0
+def is_slow(e):
+    return e.status == 429 or "too many requests" in (e.message or "").lower()
 
 
-def attempt(compartment, tenancy, compute, identity):
-    """One try. Returns "done", "retry" or "slow" (rate limited)."""
-    # 1) Any A1 already there (this script's or one made by hand)? -> stop,
-    #    so we never go past the Always Free A1 allowance.
-    existing = [
-        i
-        for i in oci.pagination.list_call_get_all_results(
-            compute.list_instances, compartment_id=compartment
-        ).data
-        if i.lifecycle_state in LIVE_STATES and i.shape == SHAPE
-    ]
-    if existing:
-        existing.sort(key=lambda i: i.display_name != NAME)
-        inst = existing[0]
-        print(f"A1 instance '{inst.display_name}' already exists ({inst.lifecycle_state}). Not creating another.")
-        report(inst)
-        return "done"
+class Bot:
+    def __init__(self, config, compartment, tenancy):
+        self.compute = oci.core.ComputeClient(config)
+        self.identity = oci.identity.IdentityClient(config)
+        self.compartment = compartment
+        self.tenancy = tenancy
+        self.ad = None
+        self.image = None
 
-    # 2) Availability domain (Osaka has exactly one).
-    ad = identity.list_availability_domains(compartment_id=tenancy).data[0].name
+    def attempt(self):
+        """One try. True = finished (workflow should stop)."""
+        existing = [
+            i
+            for i in oci.pagination.list_call_get_all_results(
+                self.compute.list_instances, compartment_id=self.compartment
+            ).data
+            if i.lifecycle_state in LIVE_STATES and i.shape == SHAPE
+        ]
+        if existing:
+            existing.sort(key=lambda i: (i.display_name != NAME, -(i.shape_config.ocpus or 0)))
+            return self.grow(existing[0])
+        return self.launch()
 
-    # 3) Newest Canonical Ubuntu 24.04 image for A1 (aarch64).
-    images = compute.list_images(
-        compartment_id=compartment,
-        operating_system="Canonical Ubuntu",
-        operating_system_version="24.04",
-        shape=SHAPE,
-        sort_by="TIMECREATED",
-        sort_order="DESC",
-    ).data
-    images = [im for im in images if "Minimal" not in (im.display_name or "")]
-    if not images:
-        raise Fatal("A1용 Ubuntu 24.04 이미지를 찾지 못했어요.")
-    image = images[0]
-    print(f"AD={ad} image={image.display_name}")
+    # --- no A1 yet: launch one --------------------------------------------
+    def launch(self):
+        if self.ad is None:
+            self.ad = self.identity.list_availability_domains(compartment_id=self.tenancy).data[0].name
+            images = self.compute.list_images(
+                compartment_id=self.compartment,
+                operating_system="Canonical Ubuntu",
+                operating_system_version="24.04",
+                shape=SHAPE,
+                sort_by="TIMECREATED",
+                sort_order="DESC",
+            ).data
+            images = [im for im in images if "Minimal" not in (im.display_name or "")]
+            if not images:
+                raise Fatal("A1용 Ubuntu 24.04 이미지를 찾지 못했어요.")
+            self.image = images[0]
+            print(f"AD={self.ad} image={self.image.display_name}")
 
-    for ocpus, mem in SHAPES:
-        details = oci.core.models.LaunchInstanceDetails(
-            compartment_id=compartment,
-            availability_domain=ad,
-            display_name=NAME,
-            shape=SHAPE,
-            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                ocpus=ocpus, memory_in_gbs=mem
-            ),
-            source_details=oci.core.models.InstanceSourceViaImageDetails(
-                image_id=image.id
-            ),
-            create_vnic_details=oci.core.models.CreateVnicDetails(
-                subnet_id=os.environ["OCI_SUBNET_OCID"].strip(),
-                assign_public_ip=True,
-            ),
-            metadata={"ssh_authorized_keys": os.environ["SSH_PUBLIC_KEY"].strip()},
-        )
+        for ocpus, mem in SHAPES:
+            details = oci.core.models.LaunchInstanceDetails(
+                compartment_id=self.compartment,
+                availability_domain=self.ad,
+                display_name=NAME,
+                shape=SHAPE,
+                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                    ocpus=ocpus, memory_in_gbs=mem
+                ),
+                source_details=oci.core.models.InstanceSourceViaImageDetails(
+                    image_id=self.image.id
+                ),
+                create_vnic_details=oci.core.models.CreateVnicDetails(
+                    subnet_id=os.environ["OCI_SUBNET_OCID"].strip(),
+                    assign_public_ip=True,
+                ),
+                metadata={"ssh_authorized_keys": os.environ["SSH_PUBLIC_KEY"].strip()},
+            )
+            try:
+                self.compute.launch_instance(details)
+            except oci.exceptions.ServiceError as e:
+                msg = (e.message or "").lower()
+                if is_slow(e):
+                    raise Slow()
+                if "capacity" in msg:
+                    print(f"Launch {ocpus:g} OCPU/{mem:g} GB: out of capacity.")
+                    continue
+                if "limit" in msg or "quota" in msg:
+                    print(f"Launch {ocpus:g} OCPU/{mem:g} GB: service limit ({e.code}).")
+                    continue
+                raise
+            print(f"CREATED {NAME}: {ocpus:g} OCPU / {mem:g} GB")
+            if ocpus >= TARGET_OCPUS and mem >= TARGET_MEM:
+                finish(ocpus, mem)
+                return True
+            notify(
+                f"A1 서버 {ocpus:g} OCPU 확보",
+                f"오라클 A1 서버 '{NAME}'를 {ocpus:g} OCPU / {mem:g} GB로 먼저 만들었어요. "
+                f"자동으로 계속 {TARGET_OCPUS:g} OCPU / {TARGET_MEM:g} GB로 늘리기를 시도해요. "
+                "늘릴 때 서버가 한 번 재부팅되니, 끝났다는 알림이 오기 전엔 중요한 작업을 올리지 마세요.",
+            )
+            return False
+        print("All sizes out of capacity this time.")
+        return False
+
+    # --- A1 exists: make it 2/12 -------------------------------------------
+    def grow(self, inst):
+        ocpus = inst.shape_config.ocpus or 0
+        mem = inst.shape_config.memory_in_gbs or 0
+        if ocpus >= TARGET_OCPUS and mem >= TARGET_MEM:
+            print(f"A1 '{inst.display_name}' is already {ocpus:g} OCPU / {mem:g} GB.")
+            finish(ocpus, mem)
+            return True
+        if inst.lifecycle_state != "RUNNING":
+            print(f"A1 '{inst.display_name}' is {inst.lifecycle_state}; waiting before resize.")
+            return False
+        if self.ad is None:
+            self.ad = inst.availability_domain
+        # Ask first (no reboot) so we only resize when capacity is really free.
         try:
-            inst = compute.launch_instance(details).data
+            report = self.compute.create_compute_capacity_report(
+                oci.core.models.CreateComputeCapacityReportDetails(
+                    compartment_id=self.tenancy,
+                    availability_domain=inst.availability_domain,
+                    shape_availabilities=[
+                        oci.core.models.CreateCapacityReportShapeAvailabilityDetails(
+                            instance_shape=SHAPE,
+                            instance_shape_config=oci.core.models.CapacityReportInstanceShapeConfig(
+                                ocpus=TARGET_OCPUS, memory_in_gbs=TARGET_MEM
+                            ),
+                        )
+                    ],
+                )
+            ).data
+            status = report.shape_availabilities[0].availability_status
         except oci.exceptions.ServiceError as e:
-            msg = (e.message or "").lower()
-            if e.status == 429 or "too many requests" in msg:
-                print(f"{ocpus:g} OCPU/{mem:g} GB: too many requests, waiting 5 min.")
-                return "slow"
-            if "capacity" in msg:
-                print(f"{ocpus:g} OCPU/{mem:g} GB: out of capacity.")
-                continue
-            if "limit" in msg or "quota" in msg:
-                print(f"{ocpus:g} OCPU/{mem:g} GB: service limit ({e.code}).")
-                continue
+            if is_slow(e):
+                raise Slow()
             raise
-        print(f"CREATED {NAME}: {ocpus:g} OCPU / {mem:g} GB")
-        output("shape", f"{ocpus:g} OCPU / {mem:g} GB")
-        report(inst)
-        return "done"
-
-    print("All sizes out of capacity this time.")
-    return "retry"
-
-
-def report(inst):
-    # The public IP is deliberately not printed or put in the (public) issue:
-    # the user reads it in the OCI console.
-    output("created", "true")
-    output("state", inst.lifecycle_state)
+        print(f"Resize {ocpus:g}->{TARGET_OCPUS:g} OCPU: capacity {status}.")
+        if status != "AVAILABLE":
+            return False
+        try:
+            self.compute.update_instance(
+                inst.id,
+                oci.core.models.UpdateInstanceDetails(
+                    shape_config=oci.core.models.UpdateInstanceShapeConfigDetails(
+                        ocpus=TARGET_OCPUS, memory_in_gbs=TARGET_MEM
+                    )
+                ),
+            )
+        except oci.exceptions.ServiceError as e:
+            if is_slow(e):
+                raise Slow()
+            if "capacity" in (e.message or "").lower():
+                print("Resize: out of capacity.")
+                return False
+            raise
+        print("Resize requested (instance reboots). Waiting for the result...")
+        end = time.time() + 15 * 60
+        time.sleep(30)
+        while time.time() < end:
+            cur = self.compute.get_instance(inst.id).data
+            if cur.lifecycle_state == "RUNNING" and (cur.shape_config.ocpus or 0) >= TARGET_OCPUS:
+                print(f"RESIZED to {cur.shape_config.ocpus:g} OCPU / {cur.shape_config.memory_in_gbs:g} GB")
+                finish(cur.shape_config.ocpus, cur.shape_config.memory_in_gbs)
+                return True
+            if cur.lifecycle_state == "RUNNING" and time.time() > end - 12 * 60:
+                print("Resize did not take (still the old size). Will try again.")
+                return False
+            time.sleep(20)
+        print("Resize still in progress after 15 min; next attempt checks again.")
+        return False
 
 
 if __name__ == "__main__":
