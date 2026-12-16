@@ -1,10 +1,16 @@
 """Try to create an OCI Always Free Ampere A1 instance.
 
-Runs from GitHub Actions on a schedule. Tries each shape size in SHAPES in
-order (default 2 OCPU/12GB, then 1 OCPU/6GB). "Out of capacity" and "Too many
-requests" are normal and end the run successfully (exit 0) so you do not get a
-failure e-mail every 5 minutes. Writes created=true to GITHUB_OUTPUT when an
-instance exists, so the workflow can stop itself and notify you.
+Runs from GitHub Actions. GitHub runs scheduled workflows far less often than
+the cron asks (often only a few times a day), so one run keeps retrying inside
+the job: every RETRY_SECONDS for up to LOOP_MINUTES. Tries each shape size in
+SHAPES in order (default 2 OCPU/12GB, then 1 OCPU/6GB). "Out of capacity" and
+"Too many requests" are normal and are retried (exit 0, no failure e-mail).
+
+Writes to GITHUB_OUTPUT:
+  created=true  an A1 instance exists -> workflow opens an issue and stops
+  fatal=<text>  settings/permission error -> workflow opens an issue and stops
+The repository is public, so its logs are public: this script never prints the
+public IP or OCIDs.
 """
 import os
 import sys
@@ -30,6 +36,8 @@ SHAPES = [
     for s in os.environ.get("SHAPES", "2/12,1/6").split(",")
     if s.strip()
 ]
+LOOP_MINUTES = float(os.environ.get("LOOP_MINUTES", "0"))
+RETRY_SECONDS = float(os.environ.get("RETRY_SECONDS", "90"))
 LIVE_STATES = {"PROVISIONING", "STARTING", "RUNNING", "STOPPING", "STOPPED"}
 
 
@@ -41,6 +49,10 @@ def output(key, value):
     print(f"[output] {key}={value}")
 
 
+class Fatal(Exception):
+    pass
+
+
 def main():
     missing = [k for k in REQUIRED if not os.environ.get(k, "").strip()]
     if missing:
@@ -49,8 +61,7 @@ def main():
 
     for ocpus, mem in SHAPES:
         if ocpus > 2 or mem > 12:
-            print(f"Refusing {ocpus} OCPU/{mem} GB: above the Always Free limit (2/12).")
-            return 1
+            return fatal(f"SHAPES 값 {ocpus:g}/{mem:g} 이 Always Free 한도(2/12)를 넘어요.")
 
     tenancy = os.environ["OCI_TENANCY_OCID"].strip()
     compartment = os.environ.get("OCI_COMPARTMENT_OCID", "").strip() or tenancy
@@ -61,11 +72,49 @@ def main():
         "key_content": os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n").strip() + "\n",
         "region": REGION,
     }
-    oci.config.validate_config(config)
-    compute = oci.core.ComputeClient(config)
-    identity = oci.identity.IdentityClient(config)
-    network = oci.core.VirtualNetworkClient(config)
+    try:
+        oci.config.validate_config(config)
+    except Exception as e:  # bad OCID/fingerprint/key format
+        return fatal(f"Secrets 형식 오류: {type(e).__name__}")
+    clients = (
+        oci.core.ComputeClient(config),
+        oci.identity.IdentityClient(config),
+    )
 
+    deadline = time.time() + LOOP_MINUTES * 60
+    n = 0
+    while True:
+        n += 1
+        print(f"--- attempt {n} ({time.strftime('%H:%M:%S')} UTC)")
+        try:
+            result = attempt(compartment, tenancy, *clients)
+        except Fatal as e:
+            return fatal(str(e))
+        except oci.exceptions.ServiceError as e:
+            if e.status in (400, 401, 404) or e.code in ("NotAuthenticated", "NotAuthorizedOrNotFound"):
+                return fatal(f"권한/인증 오류 {e.status} {e.code}")
+            print(f"Temporary error {e.status} {e.code}, will retry.")
+            result = "retry"
+        except Exception as e:  # network hiccup etc.
+            print(f"Temporary error {type(e).__name__}, will retry.")
+            result = "retry"
+        if result == "done":
+            return 0
+        wait = 300 if result == "slow" else RETRY_SECONDS
+        if time.time() + wait > deadline:
+            print("Loop time used up. The next scheduled run continues.")
+            return 0
+        time.sleep(wait)
+
+
+def fatal(reason):
+    print(f"FATAL: {reason}")
+    output("fatal", reason)
+    return 0
+
+
+def attempt(compartment, tenancy, compute, identity):
+    """One try. Returns "done", "retry" or "slow" (rate limited)."""
     # 1) Any A1 already there (this script's or one made by hand)? -> stop,
     #    so we never go past the Always Free A1 allowance.
     existing = [
@@ -79,8 +128,8 @@ def main():
         existing.sort(key=lambda i: i.display_name != NAME)
         inst = existing[0]
         print(f"A1 instance '{inst.display_name}' already exists ({inst.lifecycle_state}). Not creating another.")
-        report(compute, network, compartment, inst)
-        return 0
+        report(inst)
+        return "done"
 
     # 2) Availability domain (Osaka has exactly one).
     ad = identity.list_availability_domains(compartment_id=tenancy).data[0].name
@@ -96,8 +145,7 @@ def main():
     ).data
     images = [im for im in images if "Minimal" not in (im.display_name or "")]
     if not images:
-        print("No Ubuntu 24.04 image found for A1.Flex.")
-        return 1
+        raise Fatal("A1용 Ubuntu 24.04 이미지를 찾지 못했어요.")
     image = images[0]
     print(f"AD={ad} image={image.display_name}")
 
@@ -124,43 +172,29 @@ def main():
         except oci.exceptions.ServiceError as e:
             msg = (e.message or "").lower()
             if e.status == 429 or "too many requests" in msg:
-                print(f"{ocpus:g} OCPU/{mem:g} GB: too many requests, will retry next run.")
-                return 0
+                print(f"{ocpus:g} OCPU/{mem:g} GB: too many requests, waiting 5 min.")
+                return "slow"
             if "capacity" in msg:
                 print(f"{ocpus:g} OCPU/{mem:g} GB: out of capacity.")
                 continue
             if "limit" in msg or "quota" in msg:
-                print(f"{ocpus:g} OCPU/{mem:g} GB: service limit: {e.message}")
+                print(f"{ocpus:g} OCPU/{mem:g} GB: service limit ({e.code}).")
                 continue
-            print(f"Unexpected error {e.status} {e.code}: {e.message}")
-            return 1
-        print(f"CREATED {NAME}: {ocpus:g} OCPU / {mem:g} GB, id={inst.id}")
+            raise
+        print(f"CREATED {NAME}: {ocpus:g} OCPU / {mem:g} GB")
         output("shape", f"{ocpus:g} OCPU / {mem:g} GB")
-        report(compute, network, compartment, inst, wait=True)
-        return 0
+        report(inst)
+        return "done"
 
-    print("All sizes out of capacity this time. Next run will try again.")
-    return 0
+    print("All sizes out of capacity this time.")
+    return "retry"
 
 
-def report(compute, network, compartment, inst, wait=False):
+def report(inst):
+    # The public IP is deliberately not printed or put in the (public) issue:
+    # the user reads it in the OCI console.
     output("created", "true")
-    output("instance_id", inst.id)
-    ip = ""
-    deadline = time.time() + (300 if wait else 30)
-    while time.time() < deadline:
-        try:
-            for att in compute.list_vnic_attachments(
-                compartment_id=compartment, instance_id=inst.id
-            ).data:
-                if att.lifecycle_state == "ATTACHED":
-                    ip = network.get_vnic(att.vnic_id).data.public_ip or ""
-        except oci.exceptions.ServiceError as e:
-            print(f"(waiting for IP: {e.status})")
-        if ip:
-            break
-        time.sleep(15)
-    output("public_ip", ip or "(not yet assigned - check the OCI console)")
+    output("state", inst.lifecycle_state)
 
 
 if __name__ == "__main__":

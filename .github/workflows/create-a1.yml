@@ -1,13 +1,15 @@
 name: Create OCI A1 server
 
 on:
+  # GitHub runs schedules much less often than asked (seen: a few times a day),
+  # so each run keeps retrying for up to ~5.5 hours (LOOP_MINUTES).
   schedule:
-    - cron: "*/5 * * * *"   # every 5 minutes (GitHub may delay runs)
+    - cron: "*/30 * * * *"
   workflow_dispatch: {}      # "Run workflow" button for a manual try
 
 permissions:
   contents: read
-  actions: write   # lets the job turn this workflow off after success
+  actions: write   # lets the job turn this workflow off when it is done
   issues: write    # lets the job open an issue = e-mail notification
 
 concurrency:
@@ -19,35 +21,46 @@ jobs:
     # Runs only while the repository is public (standard runners are free there).
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 350
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
       - id: try
-        run: python create_a1.py
+        run: python -u create_a1.py
         env:
           OCI_REGION: ap-osaka-1
           INSTANCE_NAME: works
           SHAPES: "2/12,1/6"
+          LOOP_MINUTES: "330"
+          RETRY_SECONDS: "90"
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
-      - name: Notify and stop retrying
+      - name: Notify and stop retrying (server created)
         if: steps.try.outputs.created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          SHAPE: ${{ steps.try.outputs.shape }}
-          IP: ${{ steps.try.outputs.public_ip }}
           OWNER: ${{ github.repository_owner }}
         run: |
           gh issue create --repo "$GITHUB_REPOSITORY" \
-            --title "A1 서버 생성 완료 ($IP)" \
-            --body "@$OWNER 오라클 A1 서버 'works'가 만들어졌어요. 사양: ${SHAPE:-기존 서버} / 공인 IP: $IP. 자동 재시도는 꺼졌어요."
+            --title "A1 서버 생성 완료" \
+            --body "@$OWNER 오라클 A1 서버 'works'가 만들어졌어요. 공인 IP와 사양은 OCI 콘솔 > 컴퓨트 > 인스턴스에서 확인하세요(공개 저장소라 여기엔 적지 않아요). 자동 재시도는 꺼졌어요. 이제 OCI에서 이 API 키를 삭제하고 이 저장소의 Secrets도 지워 주세요."
+          gh workflow disable "${{ github.workflow }}" --repo "$GITHUB_REPOSITORY"
+      - name: Notify and stop retrying (settings error)
+        if: steps.try.outputs.fatal != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          REASON: ${{ steps.try.outputs.fatal }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "A1 자동 재시도 멈춤: 설정 오류" \
+            --body "@$OWNER 설정 문제로 재시도를 멈췄어요: $REASON. Secrets 또는 OCI 권한을 고친 뒤 Actions 탭에서 이 워크플로를 다시 켜고(Enable) Run workflow를 누르세요."
           gh workflow disable "${{ github.workflow }}" --repo "$GITHUB_REPOSITORY"
