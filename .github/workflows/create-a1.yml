@@ -1,13 +1,15 @@
 name: Create OCI A1 server
 
 on:
+  # GitHub runs schedules much less often than asked (seen: a few times a day),
+  # so each run keeps retrying for up to ~5.5 hours (LOOP_MINUTES).
   schedule:
-    - cron: "*/5 * * * *"   # every 5 minutes (GitHub may delay runs)
+    - cron: "*/30 * * * *"
   workflow_dispatch: {}      # "Run workflow" button for a manual try
 
 permissions:
   contents: read
-  actions: write   # lets the job turn this workflow off after success
+  actions: write   # lets the job turn this workflow off when it is done
   issues: write    # lets the job open an issue = e-mail notification
 
 concurrency:
@@ -19,35 +21,32 @@ jobs:
     # Runs only while the repository is public (standard runners are free there).
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 350
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
       - id: try
-        run: python create_a1.py
+        run: python -u create_a1.py
         env:
           OCI_REGION: ap-osaka-1
           INSTANCE_NAME: works
           SHAPES: "2/12,1/6"
+          LOOP_MINUTES: "330"
+          RETRY_SECONDS: "90"
+          BACKOFF_SECONDS: "300"
+          GH_TOKEN: ${{ github.token }}   # opens notification issues
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
-      - name: Notify and stop retrying
-        if: steps.try.outputs.created == 'true'
+      - name: Stop retrying (done or settings error)
+        if: steps.try.outputs.stop == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          SHAPE: ${{ steps.try.outputs.shape }}
-          IP: ${{ steps.try.outputs.public_ip }}
-          OWNER: ${{ github.repository_owner }}
-        run: |
-          gh issue create --repo "$GITHUB_REPOSITORY" \
-            --title "A1 서버 생성 완료 ($IP)" \
-            --body "@$OWNER 오라클 A1 서버 'works'가 만들어졌어요. 사양: ${SHAPE:-기존 서버} / 공인 IP: $IP. 자동 재시도는 꺼졌어요."
-          gh workflow disable "${{ github.workflow }}" --repo "$GITHUB_REPOSITORY"
+        run: gh workflow disable "${{ github.workflow }}" --repo "$GITHUB_REPOSITORY"
