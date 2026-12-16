@@ -20,7 +20,9 @@ The repository is public, so its logs are public: this script never prints the
 public IP or OCIDs. Writes stop=true to GITHUB_OUTPUT when the workflow should
 turn itself off (finished, or a settings/permission error).
 """
+import contextlib
 import datetime
+import io
 import json
 import os
 import sys
@@ -124,22 +126,30 @@ def kst_now():
     return datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
 
 
-def load_total():
+def load_counts():
+    """(runs, attempts) so far. File holds "runs attempts" (older: "attempts")."""
     try:
         with open(COUNT_FILE, encoding="utf-8") as f:
-            return int(f.read().strip() or 0)
-    except (OSError, ValueError):
-        return 0
+            parts = f.read().split()
+    except OSError:
+        return 0, 0
+    try:
+        nums = [int(x) for x in parts]
+    except ValueError:
+        return 0, 0
+    if len(nums) >= 2:
+        return nums[0], nums[1]
+    return 0, (nums[0] if nums else 0)
 
 
-def save_total(total, n):
+def save_counts(act, total, n):
     if COUNT_FILE:
         with open(COUNT_FILE, "w", encoding="utf-8") as f:
-            f.write(str(total))
+            f.write(f"{act} {total}")
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
         with open(path, "w", encoding="utf-8") as f:
-            f.write(f"누적 시도 {total}번 (이번 실행 {n}번)\n")
+            f.write(f"Act {act}: 이번 실행 {n}번 시도, 누적 {total}번\n")
 
 
 def main():
@@ -168,30 +178,42 @@ def main():
     bot = Bot(config, compartment, tenancy)
 
     deadline = time.time() + LOOP_MINUTES * 60
-    total = load_total()
+    act, total = load_counts()
+    act += 1
     n = 0
     while True:
         n += 1
         total += 1
-        save_total(total, n)
-        print(f"--- 누적 {total}번째 (이번 실행 {n}번째) {kst_now()}")
+        save_counts(act, total, n)
+        head = f"Act {act} / {n}번째 (누적 {total}) | {kst_now()}"
         wait = RETRY_SECONDS
-        try:
-            if bot.attempt():
-                return 0
-        except Fatal as e:
-            return fatal(str(e))
-        except Slow:
-            print(f"Too many requests, waiting {BACKOFF_SECONDS:g} s.")
-            wait = BACKOFF_SECONDS
-        except oci.exceptions.ServiceError as e:
-            if e.status in (400, 401, 404) or e.code in ("NotAuthenticated", "NotAuthorizedOrNotFound"):
-                return fatal(f"권한/인증 오류 {e.status} {e.code}")
-            print(f"Temporary error {e.status} {e.code}, will retry.")
-        except Exception as e:  # network hiccup etc.
-            print(f"Temporary error {type(e).__name__}, will retry.")
+        stop = None
+        buf = io.StringIO()
+        # Everything this attempt prints goes on ONE log line.
+        with contextlib.redirect_stdout(buf):
+            try:
+                if bot.attempt():
+                    stop = "done"
+            except Fatal as e:
+                stop = ("fatal", str(e))
+            except Slow:
+                print(f"요청 많음, {BACKOFF_SECONDS:g}초 쉼")
+                wait = BACKOFF_SECONDS
+            except oci.exceptions.ServiceError as e:
+                if e.status in (400, 401, 404) or e.code in ("NotAuthenticated", "NotAuthorizedOrNotFound"):
+                    stop = ("fatal", f"권한/인증 오류 {e.status} {e.code}")
+                else:
+                    print(f"일시 오류 {e.status} {e.code}")
+            except Exception as e:  # network hiccup etc.
+                print(f"일시 오류 {type(e).__name__}")
+        parts = [x.strip() for x in buf.getvalue().splitlines() if x.strip()]
+        print(" | ".join([head] + parts), flush=True)
+        if stop == "done":
+            return 0
+        if stop:
+            return fatal(stop[1])
         if time.time() + wait > deadline:
-            print("Loop time used up. The next scheduled run continues.")
+            print("이번 실행 시간 끝. 다음 예약 실행이 이어서 합니다.")
             return 0
         time.sleep(wait)
 
@@ -239,7 +261,6 @@ class Bot:
             if not images:
                 raise Fatal("A1용 Ubuntu 24.04 이미지를 찾지 못했어요.")
             self.image = images[0]
-            print(f"AD={self.ad} image={self.image.display_name}")
 
         for ocpus, mem in SHAPES:
             details = oci.core.models.LaunchInstanceDetails(
@@ -266,13 +287,13 @@ class Bot:
                 if is_slow(e):
                     raise Slow()
                 if "capacity" in msg:
-                    print(f"Launch {ocpus:g} OCPU/{mem:g} GB: out of capacity.")
+                    print(f"{ocpus:g} OCPU/{mem:g}GB 생성: 자리 없음")
                     continue
                 if "limit" in msg or "quota" in msg:
-                    print(f"Launch {ocpus:g} OCPU/{mem:g} GB: service limit ({e.code}).")
+                    print(f"{ocpus:g} OCPU/{mem:g}GB 생성: 한도 ({e.code})")
                     continue
                 raise
-            print(f"CREATED {NAME}: {ocpus:g} OCPU / {mem:g} GB")
+            print(f"{ocpus:g} OCPU/{mem:g}GB 생성 성공!")
             if ocpus >= TARGET_OCPUS and mem >= TARGET_MEM:
                 finish(ocpus, mem)
                 return True
@@ -283,7 +304,6 @@ class Bot:
                 "늘릴 때 서버가 한 번 재부팅되니, 끝났다는 알림이 오기 전엔 중요한 작업을 올리지 마세요.",
             )
             return False
-        print("All sizes out of capacity this time.")
         return False
 
     # --- A1 exists: make it 2/12 -------------------------------------------
@@ -291,11 +311,11 @@ class Bot:
         ocpus = inst.shape_config.ocpus or 0
         mem = inst.shape_config.memory_in_gbs or 0
         if ocpus >= TARGET_OCPUS and mem >= TARGET_MEM:
-            print(f"A1 '{inst.display_name}' is already {ocpus:g} OCPU / {mem:g} GB.")
+            print(f"이미 {ocpus:g} OCPU/{mem:g}GB 서버 있음")
             finish(ocpus, mem)
             return True
         if inst.lifecycle_state != "RUNNING":
-            print(f"A1 '{inst.display_name}' is {inst.lifecycle_state}; waiting before resize.")
+            print(f"서버 {inst.lifecycle_state}, 준비되면 늘리기")
             return False
         if self.ad is None:
             self.ad = inst.availability_domain
@@ -320,7 +340,7 @@ class Bot:
             if is_slow(e):
                 raise Slow()
             raise
-        print(f"Resize {ocpus:g}->{TARGET_OCPUS:g} OCPU: capacity {status}.")
+        print(f"{ocpus:g}→{TARGET_OCPUS:g} OCPU 늘리기: 용량 {'있음' if status == 'AVAILABLE' else '없음'}")
         if status != "AVAILABLE":
             return False
         try:
@@ -336,23 +356,23 @@ class Bot:
             if is_slow(e):
                 raise Slow()
             if "capacity" in (e.message or "").lower():
-                print("Resize: out of capacity.")
+                print("늘리기: 자리 없음")
                 return False
             raise
-        print("Resize requested (instance reboots). Waiting for the result...")
+        print("늘리기 요청함(재부팅)")
         end = time.time() + 15 * 60
         time.sleep(30)
         while time.time() < end:
             cur = self.compute.get_instance(inst.id).data
             if cur.lifecycle_state == "RUNNING" and (cur.shape_config.ocpus or 0) >= TARGET_OCPUS:
-                print(f"RESIZED to {cur.shape_config.ocpus:g} OCPU / {cur.shape_config.memory_in_gbs:g} GB")
+                print(f"{cur.shape_config.ocpus:g} OCPU/{cur.shape_config.memory_in_gbs:g}GB로 늘리기 성공!")
                 finish(cur.shape_config.ocpus, cur.shape_config.memory_in_gbs)
                 return True
             if cur.lifecycle_state == "RUNNING" and time.time() > end - 12 * 60:
-                print("Resize did not take (still the old size). Will try again.")
+                print("늘리기 실패, 다시 시도")
                 return False
             time.sleep(20)
-        print("Resize still in progress after 15 min; next attempt checks again.")
+        print("늘리기 15분째 진행 중, 다음에 확인")
         return False
 
 
